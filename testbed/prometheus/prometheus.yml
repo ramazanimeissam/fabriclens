@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: rdma
+    static_configs:
+      - targets: ['10.12.224.79:9879', '10.12.224.176:9879']
