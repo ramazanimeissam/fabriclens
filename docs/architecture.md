@@ -6,102 +6,100 @@ Status: **draft for review**, 13 Dec 2026. A living document: each validation ga
 
 ## 1. Goal
 
-When a distributed GPU training job slows down, tell the operator **which network component is most likely responsible** (a link, a switch port, a NIC), with the evidence and a confidence level, **or say that the network is not the cause.** Publish how often that answer is right.
+Continuously find **degraded components in an RDMA fabric** (a link, a switch port, a NIC), **explain the likely cause** (errors, congestion, flapping, misconfiguration), and give the operator the evidence to fix it. Do it openly, for any switch vendor, and **publish how accurate it is** against injected faults.
+
+The fabric is shared: a bottleneck gets fixed regardless of which workloads it hurts. Job context is an optional convenience, not the core (section 5).
 
 ## 2. Requirements
 
 | # | Requirement | Why |
 | --- | --- | --- |
-| R1 | Find and help remediate fabric degradations that slow the cluster down, whichever jobs are affected | The fabric is shared; a bottleneck must be fixed regardless of who notices it. **Open decision:** whether job context is core or optional enrichment (see section 5) |
-| R2 | Localize to a component (link, port, NIC), not just "the network" | Stopping at node or rank is what existing open tools already do |
-| R3 | Rule the network out when it's innocent (GPU, host, config) | Half the value is not sending network engineers on a wasted hunt |
-| R4 | Work with any switch vendor and with commodity hardware | Vendor tools already cover their own switches |
-| R5 | Open, reproducible, with published accuracy against injected faults | The gap Minerva and Clockwork leave (see positioning) |
+| R1 | Detect fabric degradations continuously, not only when someone complains | Grey failures (slow but not down) hurt every collective that crosses them |
+| R2 | Localize to a component: link, switch port or NIC | "Something in the network" is not actionable |
+| R3 | Explain the likely cause from counters and telemetry | The operator needs to know whether to swap an optic, fix a config or rebalance traffic |
+| R4 | Work with any switch vendor and commodity hardware | Vendor tools already cover their own switches |
+| R5 | Open, reproducible, with published accuracy against injected faults | No open tool publishes this (see positioning) |
 | R6 | Buildable by one person at about 8 h/week, mostly by reusing existing tools | Hard constraint |
+| R7 (optional, later) | Show when jobs ran on the same timeline | Lets an operator line up "the job got slow" with fabric history at a glance |
 
 ## 3. Four candidate architectures
 
-### A. Active probing mesh (the Clockwork approach)
+### A. Active probing mesh
 
 Small agents on every host send test packets between NIC pairs, constantly. Each probe's path through the fabric is known or inferred. When probes that share one link all get slower or lossy, that link is the suspect ("network tomography").
 
-- **Who does this:** Clockwork FleetLens (one-way delay every 10 ms, with its own sub-microsecond clock sync), Microsoft's Pingmesh, Alibaba's R-Pingmesh (SIGCOMM'24, RDMA-specific), and its open reimplementation **rpingmesh**.
-- **Strengths:** proven in production at large operators; finds grey failures that raise no counter; independent of any job; vendor-neutral.
-- **Weaknesses:** one-way delay needs very precise clock sync across hosts, which is research-grade work. Round-trip probing (R-Pingmesh) avoids that but is less precise. Probes must follow the same ECMP paths as real traffic or they measure the wrong path. Probing by itself doesn't need or use job data; whether a given product adds it is a product question.
-- **Clockwork specifically:** it is not probing only. Its FleetIQ suite also ships an NCCL plugin (LinkPass) that sits inside the job's traffic path, and a GPU cloud is piloting FleetLens "to prove or clear the network when jobs slow down" ([StorageNewsletter, Oct 2026](https://www.storagenewsletter.com/2026/10/13/it-press-tour-70-clockwork/)). So it has some job awareness; how FleetLens uses it is *unknown* from public material.
+- **Who does this:** Clockwork FleetLens (one-way delay every 10 ms with its own sub-microsecond clock sync, per [StorageNewsletter, Oct 2026](https://www.storagenewsletter.com/2026/10/13/it-press-tour-70-clockwork/)); Microsoft's Pingmesh; R-Pingmesh (SIGCOMM'24, RDMA-specific) and its open reimplementation **rpingmesh**.
+- **Strengths:** used in production at large operators; finds grey failures that raise no error counter; vendor-neutral.
+- **Weaknesses:** one-way delay needs very precise clock sync, which is research-grade work; round-trip probing avoids it but is less precise. Probes must follow the same ECMP paths as real traffic, or they measure the wrong path. Probing finds *where*, but says little about *why*.
 
-**"Can we just build Clockwork in the open?"** The probing part mostly exists already: rpingmesh is the open version of the approach, minus link localization (its issue #145) and minus Clockwork's clock sync. Rebuilding it would duplicate rpingmesh; contributing the localization upstream is the better move.
+### B. Job-centric correlation
 
-### B. Job-centric correlation (the plan in the strategy doc so far)
+Start from the job's own performance data (NCCL Inspector and profiler), find the slow ranks and the moment, map them to NICs and switch ports, and check which counters moved.
 
-Start from the job's own performance data (NCCL Inspector and profiler), find the slow ranks and the moment, map them to hosts, NICs and switch ports, and check which NIC and switch counters moved at that moment.
-
-- **Who does this:** NVIDIA Minerva (commercial, NVIDIA stack; its telemetry rates and localization accuracy are *unknown* from public material), CoreWeave Straggler Detection (stops at node), research such as Mycroft and Holmes.
-- **Strengths:** starts from a symptom users report; can rule the network out using GPU and host signals (R3); adds no traffic.
-- **Weaknesses, for our build** (not claims about Minerva): our counter pipeline samples every few seconds (5 s in our Prometheus lab) while collectives take milliseconds. Faster collection is possible (gNMI streaming, faster scraping), at a cost we haven't measured. Grey failures such as ECMP collisions or a marginal optic may move no error counter at all. **Whether job data alone can localize is unproven**; the March 2027 spike tests it.
+- **Who does this:** NVIDIA Minerva (commercial, NVIDIA stack; its telemetry rates and accuracy are *unknown* from public material), CoreWeave Straggler Detection (stops at node), research such as Mycroft and Holmes.
+- **Strengths:** starts from a symptom users report; adds no traffic.
+- **Weaknesses for our goal:** only sees problems when a job notices them (fails R1); whether job data can localize to a link is unproven.
 
 ### C. Switch-centric telemetry
 
-Read the fabric directly: streaming switch telemetry (gNMI), queue depths, drops, sampled flows (sFlow), or per-packet path telemetry (INT, in-band network telemetry).
+Read the fabric directly: streaming telemetry (gNMI), port and queue counters, drops, pause frames, sampled flows (sFlow), or per-packet path telemetry (INT).
 
 - **Who does this:** Arista CloudVision, Juniper Apstra, Cisco Nexus Dashboard, NVIDIA NetQ/UFM; research such as Hawkeye.
-- **Strengths:** sees inside the switches; INT shows the exact path and queue of real packets.
-- **Weaknesses:** the fine-grained parts (INT, high-rate queue telemetry) need specific hardware and are vendor-specific (fails R4); no job context (fails R1); the vendors already sell it.
+- **Strengths:** sees inside the switches; best source for *why* (R3).
+- **Weaknesses:** fine-grained features (INT, high-rate queue telemetry) need specific hardware and are vendor-specific; basic gNMI counters are vendor-neutral but say little about *where* a grey failure sits on its own.
 
-### D. Hybrid: job as trigger, probes and counters as evidence
+### D. Hybrid
 
-Combine the three, each doing what it is best at:
-
-1. **Job data (B)** detects that a job slowed, when, and which hosts are involved. It scopes the search and supplies the "not the network" evidence.
-2. **Probes (A, via rpingmesh)** localize the path segment that degraded at that time.
-3. **Counters (B and C-lite: rdma_exporter on hosts, gNMI on switches)** explain the cause: errors, congestion signals, pause frames, link flaps.
-4. **Topology** joins them: job → host → NIC → switch port → link.
+Probes say **where**, NIC and switch counters say **why**, topology connects them. Job data is optional.
 
 ## 4. Comparison
 
-| | A. Probing | B. Job-centric | C. Switch-centric | D. Hybrid |
+| | A. Probing | B. Job-centric | C. Switch-centric | D. Hybrid (A + C-lite + NIC counters) |
 | --- | --- | --- | --- | --- |
-| R1 finds fabric degradations | Yes | Only when a job notices | Yes | Yes |
-| R2 localizes a component | Yes, proven | Unproven | Yes, with special hardware | Yes, via probes |
-| R3 rules the network out | No | Yes | No | Yes |
-| R4 vendor-neutral, commodity | Yes | Yes | Partly | Yes |
+| R1 continuous detection | Yes | No, only when a job notices | Yes | Yes |
+| R2 localizes a component | Yes | Unproven | Partly; INT needs special hardware | Yes |
+| R3 explains the cause | Weak | Partly | Yes | Yes |
+| R4 vendor-neutral, commodity | Yes | Yes | Basic counters yes, INT no | Yes |
 | R5 open and benchmarked | rpingmesh open, no benchmark | Not available openly | Not available openly | This project |
-| R6 solo-buildable by reuse | Yes (reuse rpingmesh) | Yes | Partly | Yes, if built in stages |
-| Main risk | Path accuracy (ECMP) | Job data may not localize | Hardware and vendor lock | Integration effort |
+| R6 solo-buildable by reuse | Yes (rpingmesh) | Yes | Partly | Yes, in stages |
 
 ## 5. Decision (proposed)
 
-**D, the hybrid, built in stages, with probing as the localization backbone.**
+**D: fabric-centric hybrid.** Probes (rpingmesh) localize, NIC counters (rdma_exporter) and switch counters (gNMI) explain the cause, a topology map connects them, and the results are benchmarked against injected faults.
 
-**Open decision: is job context core or optional?** Two primary users are possible:
+**Job context is out of the core.** Arguments considered and rejected as reasons to make it core:
 
-- **The network team** wants every degraded link found and fixed, whoever it affects. For them, probes plus counters are the product, and job context is optional enrichment.
-- **The ML-infrastructure team** sees "training got slower" and needs to know whether to call the network team at all. For them, the job view and the "not the network" verdict are the product.
+- *Prioritizing issues by job impact:* a fabric with many simultaneous issues needs all of them fixed; ranking is not the product.
+- *Answering the ML team's "is it the network?":* fabric history answers it. If the fabric was healthy in that time window, it wasn't the network.
+- *Problems that only appear under a job's traffic:* monitoring history plus the job's run time localizes them; the job can be rerun while watching.
 
-Job context still adds three things for the network team: it ranks many small issues by which ones are hurting expensive work right now; it answers the ML team's "is it you?" quickly; and some problems only appear under the job's own traffic (for example its elephant flows colliding under ECMP), which generic probes may not reproduce. Whether those justify making it core, rather than an add-on after the fabric-centric part works, is decided after G0 (operator conversations).
+R7 (job runs marked on the timeline, for example as Grafana annotations) stays as a small optional feature.
 
-This changes one thing from the strategy doc. The strategy made job data plus counters the core and added probing later (P1, v0.6). Probing is the method proven in production for localization; job-side localization is not. So the localization evidence should come from probes plus counters from the start, and the job side should do what only it can: trigger, scope, impact, and the "not the network" verdict. The March spike still measures how much job data adds.
+**Open decision: inside rpingmesh, or a separate project?** Link localization is on rpingmesh's own roadmap (issue #145). Options:
 
-What makes fabriclens different from each existing tool is the **join** and the **benchmark**: no open tool combines the job's view with probe and counter evidence and publishes how often it is right.
+1. Contribute localization **to rpingmesh**; fabriclens becomes the cause-analysis and benchmark layer around it.
+2. Build localization **in fabriclens**, using rpingmesh only as a probe source.
+
+Decided in January 2027 after reading rpingmesh's code and talking with its maintainer. Option 1 is preferred if the maintainer agrees: contributing to the existing open tool beats competing with it.
 
 ## 6. Components
 
 | Layer | Chosen | Alternatives considered | Why |
 | --- | --- | --- | --- |
+| Probing | rpingmesh | own probe mesh; one-way-delay probing | Open, RDMA-specific, runs on Soft-RoCE; one-way delay needs clock sync we can't build |
 | NIC counters | rdma_exporter | own exporter; node_exporter | Already exports sysfs, ethtool PFC/FEC and mlx5 congestion counters; works on Soft-RoCE; node_exporter's collector failed on rxe |
 | Switch counters | gnmic (gNMI/OpenConfig) | vendor APIs (NVUE, eAPI); SNMP | Vendor-neutral (R4); streaming; SNMP too coarse |
-| Probing | rpingmesh | own probe mesh; Clockwork-style one-way delay | Open, RDMA-specific, runs on Soft-RoCE; one-way delay needs clock sync we can't build |
-| Job data | NCCL Inspector, NCCL profiler plugin | parsing training logs | Official, Prometheus-friendly, also exists for AMD (RCCL) |
-| Store and query | Prometheus + PromQL | InfluxDB, ClickHouse | Every exporter above speaks Prometheus; standard in GPU clusters |
+| Store and query | Prometheus + PromQL | InfluxDB, ClickHouse | Every source above speaks Prometheus; standard in GPU clusters |
 | Dashboards | Grafana | own UI | Standard; operators already have it |
-| Topology | **build**: LLDP (lldpd) + NCCL topology output + scheduler job info | manual config files | No tool joins job → port; this is gap 1 |
-| Analysis and decision | **build** (Python) | ML anomaly detection | Must explain its evidence and confidence; gap 2 |
+| Topology | **build**: LLDP (lldpd) + rpingmesh's view + config | manual files | Connecting probe paths, NICs and switch ports is gap 1 |
+| Localization and cause | **build or contribute** (section 5) | ML anomaly detection | Must explain its evidence and confidence; gap 2 |
 | Benchmark | **build**: fault injection + ground truth | none exists | Gap 3; the public credibility |
+| Job timeline (R7, optional) | Grafana annotations from the scheduler | full job correlation | Enough for the operator's own correlation |
 
 ## 7. What we build
 
-1. **Topology join:** job → ranks → hosts → NICs → switch ports → links.
-2. **Diagnosis engine:** detected / correlated / localized as separate levels; a confidence that reflects sampling resolution and how many independent signals agree; an explicit "not the network" verdict.
+1. **Topology:** probe paths ↔ NICs ↔ switch ports ↔ links.
+2. **Localization and cause analysis:** combine probe results with NIC and switch counters; report *where* and *why* with a confidence; keep "detected", "correlated" and "localized" separate. Possibly as a contribution to rpingmesh (section 5).
 3. **Benchmark:** reproducible fault injection with ground truth and published hit rates, misses included.
 
 Everything else is reused and integrated.
@@ -110,15 +108,15 @@ Everything else is reused and integrated.
 
 | Gate | When | Question | Pivot if the answer is bad |
 | --- | --- | --- | --- |
-| G0 | Jan 2027 | Do GPU-cluster operators find "is it the network, and where?" painful today? (2–3 conversations) | Rethink the problem before building the engine |
-| G1 | Jan–Feb 2027 | Does rpingmesh run in our lab, and can probes plus counters localize an injected bad link in emulation? Soft-RoCE traffic goes through the kernel, so `tc netem` loss and delay should work as fault injection there (to verify) | If probing can't localize in emulation, lean on counters and switch telemetry (C-lite) |
-| G2 | Mar 2027 | On a rented GPU cluster: what do job-side signals show when one rail degrades, and can they tell network from GPU? | If they can't scope or rule out, reduce the job side to time correlation and narrow the claims |
-| G3 | May–Jun 2027 | On real ConnectX hardware and a switch: do probes and counters agree on the faulty port? | If not, the benchmark reports it honestly; adjust the engine |
-| G4 | ongoing | Does Minerva open its collector, Clockwork offer a free tier, or rpingmesh add job correlation? | Integrate instead of compete; revisit the gap |
+| G0 | Jan 2027 | Do GPU-cluster operators struggle to find degraded links today? Do they care about job context, or only fabric health? (2–3 conversations) | Rethink the problem before building |
+| G1 | Jan–Feb 2027 | Does rpingmesh run in our lab, and can probes plus counters localize an injected bad link in emulation? Soft-RoCE traffic passes through the kernel, so `tc netem` loss and delay should work as fault injection (to verify) | If probing can't localize in emulation, lean on counters and switch telemetry |
+| G2 | Mar 2027 | The rented-cluster spike: re-scope it by ADR now that job-side signals are no longer core (for example, test probes and counters on a real RDMA fabric, if the provider allows it) | If no provider allows it, move real-hardware validation to the home lab |
+| G3 | May–Jun 2027 | On real ConnectX hardware and a switch: do probes and counters agree on the faulty port? | If not, the benchmark reports it honestly; adjust the analysis |
+| G4 | ongoing | Does rpingmesh ship localization, Minerva open its collector, or Clockwork offer a free tier? | Integrate instead of compete; focus on the benchmark |
 
 ## 9. Open questions
 
-- How well does rpingmesh follow real ECMP paths, and how does it map probes to links today?
-- Which NCCL signals survive on the rented cluster (Inspector only, or profiler and NetInspector too)?
+- How does rpingmesh map probes to links today, and how well does it follow real ECMP paths?
+- What does the rpingmesh maintainer think of contributed localization?
 - How much probe traffic is acceptable on a production fabric?
-- Should the first release target RoCE only (yes, per strategy) and when does InfiniBand follow?
+- RoCE first (yes); when does InfiniBand follow?
