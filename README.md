@@ -1,10 +1,12 @@
 # fabriclens
 
-When a GPU training job slows down, the cause is often in the network: a flapping optic, a congested port, a wrong ECN threshold. It shows up as slower steps, not as errors.
+A link, a switch port or a NIC in an RDMA fabric can get slower without reporting an error. Every collective that crosses it waits, and finding the culprit by hand takes time.
 
-fabriclens joins what the job sees (NCCL) with NIC counters, switch telemetry and topology to name the link, switch or NIC most likely behind a slow collective, or to say the network is not the cause. It publishes how accurately it does this against injected faults, misses included.
+fabriclens finds degraded components in the fabric and explains the likely cause. Active probes say *where*, NIC and switch counters say *why*, and a topology map connects the two. It reuses existing open-source tools for probing and telemetry, and it will publish how accurate its diagnoses are against injected faults, misses included.
 
-**Status:** early development. Nothing to run yet. Target for v0.5: October 2027.
+It watches the fabric rather than individual training jobs. Marking job runs on the same timeline is an optional later feature.
+
+**Status:** early development. Nothing to run yet. The design, the alternatives considered and the open questions are in [docs/architecture.md](docs/architecture.md).
 
 ## Development
 
